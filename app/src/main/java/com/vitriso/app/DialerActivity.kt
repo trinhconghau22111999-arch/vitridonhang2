@@ -1,0 +1,348 @@
+package com.vitriso.app
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.net.Uri
+import android.provider.ContactsContract
+import android.os.Bundle
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.view.GestureDetector
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import android.telecom.PhoneAccount
+import android.telecom.PhoneAccountHandle
+import android.telecom.TelecomManager
+import androidx.core.content.ContextCompat
+
+/** Trang bàn phím gọi điện. */
+class DialerActivity : AppCompatActivity() {
+
+    private lateinit var tvNumber: TextView
+    private lateinit var tvName: TextView
+    private var askedContacts = false
+    private val sb = StringBuilder()
+    private var pendingNumber: String? = null
+    private var pendingHandle: PhoneAccountHandle? = null
+    private lateinit var last: LinearLayout
+    private var callBtn: Button? = null
+    private val simBtns = ArrayList<Button>()
+
+    private val phonePermLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+            loadSimButtons(false)
+            askContactsPermission()
+        }
+
+    private val contactsPermLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { show() }
+
+    private val permLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+            val n = pendingNumber
+            pendingNumber = null
+            if (n != null) {
+                val h = pendingHandle
+                pendingHandle = null
+                if (ok) call(n, h) else Toast.makeText(this, "Cần cấp quyền gọi điện", Toast.LENGTH_LONG).show()
+            }
+        }
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    private fun key(label: String, onClick: () -> Unit, onLong: (() -> Unit)? = null): Button {
+        val b = Button(this)
+        b.text = label
+        b.textSize = 24f
+        b.isAllCaps = false
+        b.setOnClickListener { onClick() }
+        if (onLong != null) {
+            b.setOnLongClickListener {
+                onLong()
+                true
+            }
+        }
+        val lp = LinearLayout.LayoutParams(0, dp(68), 1f)
+        lp.setMargins(dp(6), dp(5), dp(6), dp(5))
+        b.layoutParams = lp
+        return b
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString("number", sb.toString())
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        savedInstanceState?.getString("number")?.let { sb.append(it) }
+        val root = LinearLayout(this)
+        root.orientation = LinearLayout.VERTICAL
+        root.setBackgroundColor(Color.WHITE)
+        root.setPadding(dp(12), dp(40), dp(12), dp(16))
+
+        // Tên đã lưu trong danh bạ (nếu số này có trong danh bạ)
+        tvName = TextView(this)
+        tvName.textSize = 22f
+        tvName.gravity = Gravity.CENTER
+        tvName.setTextColor(Color.parseColor("#2E7D32"))
+        tvName.setTypeface(tvName.typeface, android.graphics.Typeface.BOLD)
+        tvName.maxLines = 1
+        tvName.ellipsize = android.text.TextUtils.TruncateAt.END
+        root.addView(
+            tvName,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40))
+        )
+
+        tvNumber = TextView(this)
+        tvNumber.textSize = 34f
+        tvNumber.gravity = Gravity.CENTER
+        tvNumber.setTextColor(Color.BLACK)
+        tvNumber.hint = "Nhập số"
+        tvNumber.text = sb.toString()
+        // Chạm 2 lần vào số để sao chép
+        val copyDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent): Boolean = true
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                val num = sb.toString()
+                if (num.isEmpty()) return true
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("so dien thoai", num))
+                Toast.makeText(this@DialerActivity, "Đã sao chép số $num", Toast.LENGTH_SHORT).show()
+                return true
+            }
+        })
+        tvNumber.setOnTouchListener { _, ev -> copyDetector.onTouchEvent(ev) }
+        root.addView(
+            tvNumber,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(80))
+        )
+
+        val rows = listOf(
+            listOf("1", "2", "3"),
+            listOf("4", "5", "6"),
+            listOf("7", "8", "9"),
+            listOf("*", "0", "#")
+        )
+        for (r in rows) {
+            val row = LinearLayout(this)
+            row.orientation = LinearLayout.HORIZONTAL
+            for (k in r) {
+                row.addView(
+                    if (k == "0") key(k, { add("0") }, { add("+") })
+                    else key(k, { add(k) })
+                )
+            }
+            root.addView(row)
+        }
+
+        last = LinearLayout(this)
+        last.orientation = LinearLayout.HORIZONTAL
+        last.addView(key("Vị trí", { openLocation() }).also { it.textSize = 14f })
+        val callBtn = key("Gọi", { startCall() })
+        this.callBtn = callBtn
+        callBtn.textSize = 18f
+        callBtn.setTextColor(Color.WHITE)
+        callBtn.setBackgroundColor(Color.parseColor("#2E7D32"))
+        last.addView(callBtn)
+        last.addView(
+            key("\u232B", { del() }, { clear() })
+        )
+        root.addView(last)
+
+        val back = Button(this)
+        back.text = "Về bản đồ"
+        back.isAllCaps = false
+        back.setOnClickListener { finish() }
+        root.addView(back)
+
+
+        // Nhắn tin (dán nội dung soạn sẵn vào app tin nhắn) | Nội dung (trang soạn sẵn)
+        val msgRow = LinearLayout(this)
+        msgRow.orientation = LinearLayout.HORIZONTAL
+        val sms = Button(this)
+        sms.text = "💬 Gửi tin nhắn"
+        sms.isAllCaps = false
+        sms.setOnClickListener { sendSms() }
+        msgRow.addView(sms, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val note = Button(this)
+        note.text = "📝 Nội dung"
+        note.isAllCaps = false
+        note.setOnClickListener { startActivity(Intent(this, NoteActivity::class.java)) }
+        msgRow.addView(note, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        root.addView(msgRow)
+
+        // Đẩy nút Lịch sử cuộc gọi xuống dưới cùng màn hình
+        root.addView(View(this), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        val hist = Button(this)
+        hist.text = "Lịch sử cuộc gọi"
+        hist.isAllCaps = false
+        hist.setOnClickListener {
+            // Đang nhập số thì mở trang chi tiết của số đó; chưa nhập thì mở danh sách tất cả
+            val i = Intent(this, CallHistoryActivity::class.java)
+            Phone.normalize(sb.toString())?.let { i.putExtra(CallHistoryActivity.EXTRA_NUMBER, it) }
+            startActivity(i)
+        }
+        root.addView(hist)
+
+        setContentView(root)
+        loadSimButtons()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE) ==
+            PackageManager.PERMISSION_GRANTED
+        ) askContactsPermission()
+        show()
+
+        val d = intent?.data
+        if (d?.scheme == "tel") {
+            sb.append(d.schemeSpecificPart ?: "")
+            show()
+        }
+    }
+
+    private fun add(s: String) {
+        if (sb.length < 30) sb.append(s)
+        show()
+    }
+
+    private fun del() {
+        if (sb.isNotEmpty()) sb.deleteCharAt(sb.length - 1)
+        show()
+    }
+
+    private fun clear() {
+        sb.setLength(0)
+        show()
+    }
+
+    private fun show() {
+        tvNumber.text = sb.toString()
+        tvName.text = contactName(sb.toString()) ?: ""
+    }
+
+    /** Xin quyền đọc danh bạ một lần để hiện tên người đã lưu số này. */
+    private fun askContactsPermission() {
+        if (askedContacts) return
+        askedContacts = true
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) contactsPermLauncher.launch(Manifest.permission.READ_CONTACTS)
+    }
+
+    /** Tên trong danh bạ của số đang nhập, null nếu chưa lưu hoặc chưa có quyền. */
+    private fun contactName(number: String): String? {
+        if (number.length < 3) return null
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) return null
+        return try {
+            val uri = Uri.withAppendedPath(
+                ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(number)
+            )
+            contentResolver.query(
+                uri, arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME), null, null, null
+            )?.use { c -> if (c.moveToFirst()) c.getString(0)?.takeIf { it.isNotBlank() } else null }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun startCall(h: PhoneAccountHandle? = null) {
+        val n = sb.toString()
+        if (n.isEmpty()) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CALL_PHONE) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            call(n, h)
+        } else {
+            pendingNumber = n
+            pendingHandle = h
+            permLauncher.launch(Manifest.permission.CALL_PHONE)
+        }
+    }
+
+    /** Các SIM đang dùng để gọi (máy hai SIM sẽ có hai tài khoản). */
+    private fun simAccounts(): List<PhoneAccountHandle> = Sims.accounts(this)
+
+    /** Máy hai SIM: hiện Gọi SIM 1 và Gọi SIM 2 để chọn. Máy một SIM: giữ nút Gọi như cũ. */
+    private fun loadSimButtons(askPerm: Boolean = true) {
+        val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!granted && askPerm) {
+            phonePermLauncher.launch(Manifest.permission.READ_PHONE_STATE)
+            return
+        }
+        simBtns.forEach { last.removeView(it) }
+        simBtns.clear()
+        val sims = if (granted) simAccounts() else emptyList()
+        val single = callBtn
+        if (sims.size >= 2) {
+            single?.visibility = View.GONE
+            sims.take(2).forEachIndexed { i, h ->
+                val b = key("Gọi SIM ${i + 1}", { startCall(h) })
+                b.textSize = 15f
+                b.setTextColor(Color.WHITE)
+                b.setBackgroundColor(Color.parseColor("#2E7D32"))
+                last.addView(b, 1 + i)
+                simBtns.add(b)
+            }
+        } else {
+            single?.visibility = View.VISIBLE
+        }
+    }
+
+    @android.annotation.SuppressLint("MissingPermission")
+    private fun call(n: String, h: PhoneAccountHandle?) {
+        try {
+            val i = Intent(Intent.ACTION_CALL, Uri.fromParts("tel", n, null))
+            if (h != null) i.putExtra(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, h)
+            startActivity(i)
+        } catch (e: Exception) {
+            Toast.makeText(this, "Không gọi được", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    /** Mở app tin nhắn: số đang nhập đã điền sẵn, nội dung soạn sẵn được dán vào ô soạn. */
+    private fun sendSms() {
+        val n = sb.toString()
+        if (n.isEmpty()) {
+            Toast.makeText(this, "Nhập số trước khi nhắn tin", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val body = getSharedPreferences(NoteActivity.PREFS, MODE_PRIVATE).getString(NoteActivity.KEY, "") ?: ""
+        if (body.isBlank()) {
+            Toast.makeText(this, "Chưa có nội dung soạn sẵn, bấm nút Nội dung để soạn", Toast.LENGTH_LONG).show()
+        }
+        try {
+            val i = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:" + Uri.encode(n)))
+            i.putExtra("sms_body", body)
+            startActivity(i)
+        } catch (e: Exception) {
+            Toast.makeText(this, "Không mở được app tin nhắn", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun openLocation() {
+        val n = sb.toString()
+        if (Phone.normalize(n) == null) {
+            Toast.makeText(this, "Nhập đủ số điện thoại để xem vị trí", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val i = Intent(this, MainActivity::class.java)
+        i.action = Intent.ACTION_VIEW
+        i.data = Uri.fromParts("tel", n, null)
+        i.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        startActivity(i)
+        finish()
+    }
+}

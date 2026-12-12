@@ -1,0 +1,231 @@
+package com.vitriso.app
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+
+data class Place(
+    val phone: String,
+    val name: String,
+    val lat: Double,
+    val lng: Double,
+    val photo: String? = null
+) {
+    /** Tên các file ảnh của vị trí (nhiều ảnh cách nhau bằng dấu phẩy). */
+    val photos: List<String>
+        get() = photo?.split(",")?.filter { it.isNotBlank() } ?: emptyList()
+}
+
+/**
+ * places: lưu vĩnh viễn, mỗi số điện thoại chỉ một dòng.
+ * visits: các ngày mà số đó được tra cứu (dùng để đánh dấu theo ngày).
+ */
+/** Mã vận đơn gắn với một vị trí; ảnh cục hàng (nếu có) lưu trong thư mục photos. */
+data class Tracking(val code: String, val photo: String?, val created: Long)
+
+class Db(ctx: Context) : SQLiteOpenHelper(ctx, "vitriso.db", null, 4) {
+
+    override fun onCreate(db: SQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE places(phone TEXT PRIMARY KEY, name TEXT NOT NULL, " +
+                "lat REAL NOT NULL, lng REAL NOT NULL, created INTEGER NOT NULL, photo TEXT)"
+        )
+        db.execSQL(
+            "CREATE TABLE visits(phone TEXT NOT NULL, day TEXT NOT NULL, PRIMARY KEY(phone, day))"
+        )
+        db.execSQL(
+            "CREATE TABLE tracking(id INTEGER PRIMARY KEY AUTOINCREMENT, phone TEXT NOT NULL, " +
+                "code TEXT NOT NULL, photo TEXT, created INTEGER NOT NULL)"
+        )
+        db.execSQL("CREATE TABLE delivered(phone TEXT NOT NULL, day TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(phone, day))")
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 4) {
+            db.execSQL("CREATE TABLE delivered(phone TEXT NOT NULL, day TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(phone, day))")
+        }
+        if (oldVersion < 2) {
+            db.execSQL("ALTER TABLE places ADD COLUMN photo TEXT")
+        }
+        if (oldVersion < 3) {
+            db.execSQL(
+                "CREATE TABLE tracking(id INTEGER PRIMARY KEY AUTOINCREMENT, phone TEXT NOT NULL, " +
+                    "code TEXT NOT NULL, photo TEXT, created INTEGER NOT NULL)"
+            )
+        }
+    }
+
+    @Volatile private var allCache: List<Place>? = null
+
+    private fun readPlaces(sql: String, args: Array<String>): List<Place> {
+        val out = ArrayList<Place>()
+        readableDatabase.rawQuery(sql, args).use { c ->
+            while (c.moveToNext()) {
+                out.add(Place(c.getString(0), c.getString(1), c.getDouble(2), c.getDouble(3), c.getString(4)))
+            }
+        }
+        return out
+    }
+
+    fun getPlace(phone: String): Place? =
+        readPlaces("SELECT phone,name,lat,lng,photo FROM places WHERE phone=?", arrayOf(phone)).firstOrNull()
+
+    /** Trả về false nếu số đã tồn tại (không ghi đè). */
+    fun insertPlace(p: Place): Boolean {
+        allCache = null
+        val cv = ContentValues()
+        cv.put("phone", p.phone)
+        cv.put("name", p.name)
+        cv.put("lat", p.lat)
+        cv.put("lng", p.lng)
+        cv.put("created", System.currentTimeMillis())
+        cv.put("photo", p.photo)
+        return writableDatabase.insertWithOnConflict("places", null, cv, SQLiteDatabase.CONFLICT_IGNORE) != -1L
+    }
+
+    /**
+     * Xoá hẳn một vị trí (kèm lần ghé, đã giao, mã vận đơn).
+     * Trả về tên các file ảnh đã gắn với số này để bên ngoài xoá file.
+     */
+    fun deletePlace(phone: String): List<String> {
+        allCache = null
+        val files = ArrayList<String>()
+        getPlace(phone)?.let { files.addAll(it.photos) }
+        readableDatabase.rawQuery(
+            "SELECT photo FROM tracking WHERE phone=? AND photo IS NOT NULL", arrayOf(phone)
+        ).use { c ->
+            while (c.moveToNext()) {
+                c.getString(0).split(",").filter { it.isNotBlank() }.forEach { files.add(it) }
+            }
+        }
+        val d = writableDatabase
+        d.beginTransaction()
+        try {
+            d.delete("places", "phone=?", arrayOf(phone))
+            d.delete("visits", "phone=?", arrayOf(phone))
+            d.delete("delivered", "phone=?", arrayOf(phone))
+            d.delete("tracking", "phone=?", arrayOf(phone))
+            d.setTransactionSuccessful()
+        } finally {
+            d.endTransaction()
+        }
+        return files
+    }
+
+    fun updateName(phone: String, name: String) {
+        allCache = null
+        val cv = ContentValues()
+        cv.put("name", name)
+        writableDatabase.update("places", cv, "phone=?", arrayOf(phone))
+    }
+
+    fun insertTracking(phone: String, code: String, photo: String?, created: Long) {
+        val cv = ContentValues()
+        cv.put("phone", phone)
+        cv.put("code", code)
+        cv.put("photo", photo)
+        cv.put("created", created)
+        writableDatabase.insert("tracking", null, cv)
+    }
+
+    /** Xóa mã vận đơn tạo trước mốc `before` (đầu ngày hôm nay); trả về tên các ảnh cục hàng đi kèm. */
+    fun purgeTrackingBefore(before: Long): List<String> {
+        val photos = ArrayList<String>()
+        val db = writableDatabase
+        db.rawQuery(
+            "SELECT photo FROM tracking WHERE created<? AND photo IS NOT NULL", arrayOf(before.toString())
+        ).use { c -> while (c.moveToNext()) photos.add(c.getString(0)) }
+        db.delete("tracking", "created<?", arrayOf(before.toString()))
+        return photos
+    }
+
+    fun hasTracking(phone: String, code: String): Boolean =
+        readableDatabase.rawQuery(
+            "SELECT 1 FROM tracking WHERE phone=? AND code=?", arrayOf(phone, code)
+        ).use { c -> c.moveToFirst() }
+
+    /** Các số (vị trí) đã gắn mã này, mới gắn gần nhất đứng đầu. */
+    fun phonesByCode(code: String): List<String> {
+        val out = ArrayList<String>()
+        readableDatabase.rawQuery(
+            "SELECT phone FROM tracking WHERE code=? ORDER BY id DESC", arrayOf(code)
+        ).use { c ->
+            while (c.moveToNext()) {
+                val p = c.getString(0)
+                if (p !in out) out.add(p)
+            }
+        }
+        return out
+    }
+
+    fun trackingOf(phone: String): List<Tracking> {
+        val out = ArrayList<Tracking>()
+        readableDatabase.rawQuery(
+            "SELECT code, photo, created FROM tracking WHERE phone=? ORDER BY id", arrayOf(phone)
+        ).use { c ->
+            while (c.moveToNext()) out.add(Tracking(c.getString(0), c.getString(1), c.getLong(2)))
+        }
+        return out
+    }
+
+    fun setPhoto(phone: String, photo: String?) {
+        allCache = null
+        val cv = ContentValues()
+        cv.put("photo", photo)
+        writableDatabase.update("places", cv, "phone=?", arrayOf(phone))
+    }
+
+    /** Trả về true nếu hôm nay số này chưa được đánh dấu trước đó. */
+    fun markVisit(phone: String, day: String): Boolean {
+        val cv = ContentValues()
+        cv.put("phone", phone)
+        cv.put("day", day)
+        return writableDatabase.insertWithOnConflict("visits", null, cv, SQLiteDatabase.CONFLICT_IGNORE) != -1L
+    }
+
+    fun unmarkVisit(phone: String, day: String) {
+        writableDatabase.delete("visits", "phone=? AND day=?", arrayOf(phone, day))
+    }
+
+    fun isMarked(phone: String, day: String): Boolean {
+        return readableDatabase.rawQuery(
+            "SELECT 1 FROM visits WHERE phone=? AND day=?", arrayOf(phone, day)
+        ).use { c -> c.moveToFirst() }
+    }
+
+    /** Đã giao trong ngày: vị trí được ẩn khỏi chuyến nhưng vẫn lưu để xem lại / tìm lại. */
+    fun markDelivered(phone: String, day: String, at: Long) {
+        val cv = ContentValues()
+        cv.put("phone", phone)
+        cv.put("day", day)
+        cv.put("at", at)
+        writableDatabase.insertWithOnConflict("delivered", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun unmarkDelivered(phone: String, day: String) {
+        writableDatabase.delete("delivered", "phone=? AND day=?", arrayOf(phone, day))
+    }
+
+    fun isDelivered(phone: String, day: String): Boolean =
+        readableDatabase.rawQuery(
+            "SELECT 1 FROM delivered WHERE phone=? AND day=?", arrayOf(phone, day)
+        ).use { c -> c.moveToFirst() }
+
+    fun deliveredPlaces(day: String): List<Place> = readPlaces(
+        "SELECT p.phone,p.name,p.lat,p.lng,p.photo FROM places p JOIN delivered v ON v.phone=p.phone " +
+            "WHERE v.day=? ORDER BY v.at DESC",
+        arrayOf(day)
+    )
+
+    fun todayPlaces(day: String): List<Place> = readPlaces(
+        "SELECT p.phone,p.name,p.lat,p.lng,p.photo FROM places p JOIN visits v ON v.phone=p.phone " +
+            "WHERE v.day=? ORDER BY v.rowid",
+        arrayOf(day)
+    )
+
+    /** Có cache trong bộ nhớ; tự làm mới khi bảng places thay đổi. */
+    fun allPlaces(): List<Place> = allCache ?: readPlaces(
+        "SELECT phone,name,lat,lng,photo FROM places ORDER BY name COLLATE NOCASE", emptyArray()
+    ).also { allCache = it }
+}
